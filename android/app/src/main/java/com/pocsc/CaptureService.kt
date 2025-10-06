@@ -28,6 +28,9 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import android.util.Log
+import android.app.ActivityManager
+import android.app.usage.UsageStatsManager
+import android.app.usage.UsageEvents
 
 class CaptureService : Service() {
     private val TAG = "CaptureService"
@@ -44,6 +47,7 @@ class CaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var worker: Handler? = null
+    private var targetPackage: String? = null // null means capture entire screen
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,6 +70,14 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_OK) ?: Activity.RESULT_OK
         val data = intent?.getParcelableExtra<Intent>("data")
+        targetPackage = intent?.getStringExtra("targetPackage")
+        
+        if (targetPackage != null) {
+            Toast.makeText(this, "Capturing app: ${getAppName(targetPackage!!)}", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "Capturing entire screen", Toast.LENGTH_SHORT).show()
+        }
+        
         return try {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             if (data != null) {
@@ -80,6 +92,55 @@ class CaptureService : Service() {
             Toast.makeText(this, "Capture start error: ${e.message}", Toast.LENGTH_LONG).show()
             START_NOT_STICKY
         }
+    }
+    
+    private fun getAppName(packageName: String): String {
+        return try {
+            val pm = packageManager
+            val appInfo = pm.getApplicationInfo(packageName, 0)
+            pm.getApplicationLabel(appInfo).toString()
+        } catch (e: Exception) {
+            packageName
+        }
+    }
+    
+    private fun getForegroundPackage(): String? {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                val time = System.currentTimeMillis()
+                val usageEvents = usm.queryEvents(time - 1000, time)
+                val event = UsageEvents.Event()
+                var lastPackage: String? = null
+                while (usageEvents.hasNextEvent()) {
+                    usageEvents.getNextEvent(event)
+                    if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                        lastPackage = event.packageName
+                    }
+                }
+                return lastPackage
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting foreground package: ${e.message}")
+        }
+        return null
+    }
+    
+    private fun shouldCaptureNow(): Boolean {
+        if (targetPackage == null) {
+            // Capture entire screen - always capture
+            return true
+        }
+        
+        // Check if target app is in foreground
+        val foregroundApp = getForegroundPackage()
+        val shouldCapture = foregroundApp == targetPackage
+        
+        if (!shouldCapture) {
+            Log.d(TAG, "Target app not in foreground. Current: $foregroundApp, Target: $targetPackage")
+        }
+        
+        return shouldCapture
     }
 
     override fun onDestroy() {
@@ -101,9 +162,14 @@ class CaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(NotificationChannel(channelId, "Screen Capture", NotificationManager.IMPORTANCE_LOW))
         }
+        val text = if (targetPackage != null) {
+            "Capturing ${getAppName(targetPackage!!)} (5-10s interval)"
+        } else {
+            "Capturing entire screen (5-10s interval)"
+        }
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("Capture running")
-            .setContentText("Capturing screenshot every 10s")
+            .setContentText(text)
             .setSmallIcon(R.mipmap.ic_launcher)
             .build()
     }
@@ -130,27 +196,40 @@ class CaptureService : Service() {
     private var lastSavedAtMs: Long = 0L
     private var lastImageHash: Long = 0L
     private var lastExtractedText: String = ""
+    private var currentInterval: Long = 10000L // Start with 10 seconds
+    
     private val onImageAvailableListener = ImageReader.OnImageAvailableListener { reader ->
         try {
             val now = System.currentTimeMillis()
-            if (now - lastSavedAtMs < java.util.concurrent.TimeUnit.SECONDS.toMillis(10)) {
+            
+            // Check if enough time has passed based on current interval
+            if (now - lastSavedAtMs < currentInterval) {
                 reader.acquireLatestImage()?.close()
                 return@OnImageAvailableListener
             }
+            
+            // Check if we should capture based on target app
+            if (!shouldCaptureNow()) {
+                reader.acquireLatestImage()?.close()
+                return@OnImageAvailableListener
+            }
+            
             acquireLatestBitmap()?.let { bmp ->
                 val hash = computeDHash(bmp)
                 val textSame = isSameByText(bmp)
                 if (hammingDistance(hash, lastImageHash) <= 3 || textSame) {
                     android.os.Handler(mainLooper).post {
-                        Toast.makeText(this, "Same data/image - not captured", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "Same data/image - waiting 5s", Toast.LENGTH_SHORT).show()
                     }
                     lastSavedAtMs = now
+                    currentInterval = 5000L // 5 seconds for same screenshot
                     bmp.recycle()
                 } else {
                     saveBitmapToCache(bmp)
                     bmp.recycle()
                     lastSavedAtMs = now
                     lastImageHash = hash
+                    currentInterval = 10000L // 10 seconds for different screenshot
                     extractTextAsync()
                     try {
                         getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
@@ -170,26 +249,33 @@ class CaptureService : Service() {
             override fun run() {
                 try {
                     val now = System.currentTimeMillis()
-                    if (now - lastSavedAtMs >= java.util.concurrent.TimeUnit.SECONDS.toMillis(10)) {
-                        acquireLatestBitmap()?.let { bmp ->
-                            val hash = computeDHash(bmp)
-                            val textSame = isSameByText(bmp)
-                            if (hammingDistance(hash, lastImageHash) <= 3 || textSame) {
-                                android.os.Handler(mainLooper).post {
-                                    Toast.makeText(this@CaptureService, "Same data/image - not captured", Toast.LENGTH_SHORT).show()
+                    
+                    // Check if enough time has passed based on current interval
+                    if (now - lastSavedAtMs >= currentInterval) {
+                        // Check if we should capture based on target app
+                        if (shouldCaptureNow()) {
+                            acquireLatestBitmap()?.let { bmp ->
+                                val hash = computeDHash(bmp)
+                                val textSame = isSameByText(bmp)
+                                if (hammingDistance(hash, lastImageHash) <= 3 || textSame) {
+                                    android.os.Handler(mainLooper).post {
+                                        Toast.makeText(this@CaptureService, "Same data/image - waiting 5s", Toast.LENGTH_SHORT).show()
+                                    }
+                                    lastSavedAtMs = now
+                                    currentInterval = 5000L // 5 seconds for same screenshot
+                                    bmp.recycle()
+                                } else {
+                                    saveBitmapToCache(bmp)
+                                    bmp.recycle()
+                                    lastSavedAtMs = now
+                                    lastImageHash = hash
+                                    currentInterval = 10000L // 10 seconds for different screenshot
+                                    extractTextAsync()
+                                    try {
+                                        getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
+                                            .edit().putLong("last_hash", lastImageHash).apply()
+                                    } catch (_: Exception) {}
                                 }
-                                lastSavedAtMs = now
-                                bmp.recycle()
-                            } else {
-                                saveBitmapToCache(bmp)
-                                bmp.recycle()
-                                lastSavedAtMs = now
-                                lastImageHash = hash
-                                extractTextAsync()
-                                try {
-                                    getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
-                                        .edit().putLong("last_hash", lastImageHash).apply()
-                                } catch (_: Exception) {}
                             }
                         }
                     } else {

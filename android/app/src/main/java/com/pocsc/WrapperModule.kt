@@ -10,9 +10,15 @@ import android.widget.Toast
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import android.os.PowerManager
+import android.app.NotificationManager
+import android.content.Context
+import android.os.PowerManager.WakeLock
 
 class WrapperModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx) {
     override fun getName(): String = "Wrapper"
+    
+    private var wakeLock: WakeLock? = null
 
     @ReactMethod
     fun hasOverlayPermission(promise: Promise) {
@@ -95,6 +101,65 @@ class WrapperModule(private val ctx: ReactApplicationContext) : ReactContextBase
             promise.resolve(txt)
         } catch (e: Exception) {
             promise.resolve("")
+        }
+    }
+
+    @ReactMethod
+    fun enableWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val powerManager = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK or PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "pocsc:ScreenCaptureWakeLock"
+                )
+                wakeLock?.acquire()
+                Toast.makeText(ctx, "Wake lock enabled - device won't sleep", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Wake lock error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @ReactMethod
+    fun disableWakeLock() {
+        try {
+            wakeLock?.let {
+                if (it.isHeld) {
+                    it.release()
+                }
+                wakeLock = null
+                Toast.makeText(ctx, "Wake lock disabled", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Wake lock release error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @ReactMethod
+    fun blockNotifications(block: Boolean) {
+        try {
+            val notificationManager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (block) {
+                    // Set DND mode - this requires special permission
+                    if (notificationManager.isNotificationPolicyAccessGranted) {
+                        notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE)
+                        Toast.makeText(ctx, "Notifications blocked", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(ctx, "Need DND permission to block notifications", Toast.LENGTH_LONG).show()
+                        // Request DND permission
+                        val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(intent)
+                    }
+                } else {
+                    notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                    Toast.makeText(ctx, "Notifications unblocked", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Notification block error: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
