@@ -609,26 +609,63 @@ function extractBLRYAccountInfo(lines: string[]): Partial<IBankStatementData> {
     toDate: '',
   };
 
+  console.log('[BLRY] Starting account info extraction from', lines.length, 'lines');
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const lineLower = line.toLowerCase().trim();
+
+    console.log(`[BLRY] Line ${i}: "${line}"`);
 
     // Look for account number after "Account Number" text
-    if (line.toLowerCase().includes('account number')) {
+    if (lineLower === 'account number' || lineLower.includes('account number')) {
+      console.log('[BLRY] Found "Account Number" label at line', i);
+      
+      // Check next line for account number
       if (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        if (nextLine.match(/^\d{15,25}$/)) {
-          info.accountNumber = nextLine;
+        const nextLine = lines[i + 1].trim();
+        console.log('[BLRY] Next line:', nextLine);
+        
+        // Remove common OCR artifacts from account number
+        let cleanedAccountNumber = nextLine
+          .replace(/[Oo]/g, '0')  // O/o -> 0
+          .replace(/[Il|]/g, '1')  // I/l/| -> 1
+          .replace(/[Ss$]/g, '5')  // S/s/$ -> 5
+          .replace(/\s/g, '')      // Remove spaces
+          .replace(/[^\d]/g, '');   // Keep only digits
+        
+        console.log('[BLRY] Cleaned account number:', cleanedAccountNumber);
+        
+        // Check if it looks like an account number (15-26 digits)
+        if (cleanedAccountNumber.match(/^\d{15,26}$/)) {
+          info.accountNumber = cleanedAccountNumber;
+          console.log('[BLRY] ✅ Account number found:', info.accountNumber);
+          break; // Stop after finding account number
+        } else {
+          console.log('[BLRY] ❌ Next line does not match account number pattern');
         }
       }
     }
 
-    // Extract account number from long numeric sequences
-    if (line.match(/^\d{18,25}$/)) {
-      info.accountNumber = line;
+    // Also try to extract account number from long numeric sequences directly
+    const cleanedLine = line
+      .replace(/[Oo]/g, '0')
+      .replace(/[Il|]/g, '1')
+      .replace(/[Ss$]/g, '5')
+      .replace(/\s/g, '')
+      .replace(/[^\d]/g, '');
+    
+    if (cleanedLine.match(/^\d{18,26}$/) && !info.accountNumber) {
+      info.accountNumber = cleanedLine;
+      console.log('[BLRY] ✅ Account number found from numeric sequence:', info.accountNumber);
     }
   }
 
-  console.log('[BLRY] Account info parsed:', info.accountNumber);
+  console.log('[BLRY] Final account info parsed:', {
+    accountNumber: info.accountNumber || 'NOT FOUND',
+    branch: info.branch,
+  });
+  
   return info;
 }
 
@@ -829,12 +866,13 @@ export function createBankStatementRequest(
   return {
     recco_id: '',
     bank_name: statementData.branch,
-    account_name: statementData.name,
+    account_number: statementData.accountNumber,
     action_type: ActionType.Telegram,
     upload_file_name: statementData.upload_file_name,
     upload_file_id: statementData.upload_file_id,
     transaction_entries: statementData.txnData,
     chat_id: '',
+    instance_name: '',
   };
 }
 

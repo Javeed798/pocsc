@@ -174,7 +174,7 @@ function createSQSClient(): SQSClient {
 }
 
 /**
- * Initialize the SQS client
+ * Initialize the SQS client  
  */
 function initializeQueueService(): void {
   console.log('[Queue] Initializing queue service');
@@ -268,13 +268,14 @@ export async function postStatementData(
         timestamp: new Date().toISOString(),
       };
 
-      console.log('[Queue] Sending chunk', {
-        chunk: chunkNumber,
-        of: totalChunks,
-        txns: currentChunkSize,
-        startTxn: i + 1,
-        endTxn: i + currentChunkSize,
-      });
+      console.log('[Queue] ========== CHUNK PREPARATION ==========');
+      console.log('[Queue] Chunk:', chunkNumber, 'of', totalChunks);
+      console.log('[Queue] Transactions in chunk:', currentChunkSize);
+      console.log('[Queue] Transaction range:', i + 1, 'to', i + currentChunkSize);
+      console.log('[Queue] Event Name:', postFetchEvent.event_name);
+      console.log('[Queue] Data Length:', postFetchEvent.data?.length || 0);
+      console.log('[Queue] Data Preview (first 300 chars):', postFetchEvent.data?.substring(0, 300));
+      console.log('[Queue] ===========================================');
 
       // Retry logic for this chunk
       let success = false;
@@ -361,39 +362,77 @@ async function postEventToQueue(event: IEventQueueData): Promise<any> {
       throw new Error('Invalid event: missing event_name or data');
     }
 
-    const command = new SendMessageCommand({
+    // Create timestamp object in the format expected by ParseQueueData
+    const timeStampEvent = {
+      timeStamp: event.timestamp || new Date().toISOString(),
+      timeStampType: 'ISO',
+    };
+
+    console.log('[Queue] Preparing message for SQS', {
+      eventName: event.event_name,
+      dataLength: event.data?.length || 0,
+      timestamp: timeStampEvent.timeStamp,
+    });
+
+    // Build SQS message params matching your backend's PostEventToQueue format
+    const messageParams: any = {
       QueueUrl: queueConfig.queue_url,
-      MessageBody: JSON.stringify(event),
+      MessageBody: event.event_name, // MessageBody should be event_name (not data)
       MessageAttributes: {
         EventName: {
           DataType: 'String',
           StringValue: event.event_name,
         },
-        Timestamp: {
+        Data: {
           DataType: 'String',
-          StringValue: event.timestamp,
+          StringValue: event.data, // This is where ParseQueueData extracts the actual data from
+        },
+        TimeStamp: {
+          DataType: 'String',
+          StringValue: JSON.stringify(timeStampEvent),
         },
       },
-    });
+    };
 
+    // Add MessageGroupId and MessageDeduplicationId for FIFO queues
+    if (event.message_group_id) {
+      messageParams.MessageGroupId = event.message_group_id;
+    }
+    if (event.message_deduplication_id) {
+      messageParams.MessageDeduplicationId = event.message_deduplication_id;
+    }
+
+    const command = new SendMessageCommand(messageParams);
+
+    console.log('[Queue] ========== SENDING TO SQS ==========');
+    console.log('[Queue] Queue URL:', queueConfig.queue_url);
+    console.log('[Queue] MessageBody:', event.event_name);
+    if (event.message_group_id) {
+      console.log('[Queue] MessageGroupId:', event.message_group_id);
+    }
+    if (event.message_deduplication_id) {
+      console.log('[Queue] MessageDeduplicationId:', event.message_deduplication_id);
+    }
     const response = await client.send(command);
-
     if (!response.MessageId) {
       throw new Error('No MessageId received from SQS');
     }
 
-    console.log('[Queue] Message sent to SQS', {
+    console.log('[Queue] ✅ Message sent to SQS successfully', {
       messageId: response.MessageId,
       eventName: event.event_name,
+      queueUrl: queueConfig.queue_url,
+      timestamp: timeStampEvent.timeStamp,
     });
 
     return response;
   } catch (error) {
     const err = error as Error;
-    console.error('[Queue] Error posting to SQS queue:', {
+    console.error('[Queue] ❌ Error posting to SQS queue:', {
       error: err.message,
       name: err.name,
       stack: err.stack,
+      queueUrl: queueConfig.queue_url,
     });
     throw error;
   }

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">pocsc</string>
+    <string name="accessibility_service_description">Allows automatic screen refresh in supported apps when content is unchanged. This service can perform gestures to refresh content automatically.</string>
 </resources>

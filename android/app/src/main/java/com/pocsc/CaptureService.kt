@@ -31,6 +31,13 @@ import android.util.Log
 import android.app.ActivityManager
 import android.app.usage.UsageStatsManager
 import android.app.usage.UsageEvents
+import android.os.PowerManager
+import android.os.PowerManager.WakeLock
+
+enum class CaptureMode {
+    ENTIRE_SCREEN,
+    APP_SPECIFIC
+}
 
 class CaptureService : Service() {
     private val TAG = "CaptureService"
@@ -48,6 +55,15 @@ class CaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var worker: Handler? = null
     private var targetPackage: String? = null // null means capture entire screen
+    private var lastSuccessfulCaptureTime: Long = 0L
+    private var consecutiveFailedChecks: Int = 0
+    private var lastAppSwitchTime: Long = 0L
+    private var lastNoForegroundToastAtMs: Long = 0L
+    private var wakeLock: WakeLock? = null
+    private var consecutiveSameContentCount: Int = 0
+    private var captureMode: CaptureMode = CaptureMode.ENTIRE_SCREEN
+    private var lastToastAtMs: Long = 0L
+    private var lastToastMsg: String = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,6 +72,19 @@ class CaptureService : Service() {
         val thread = HandlerThread("capture-worker").also { it.start() }
         worker = Handler(thread.looper)
         startForeground(101, buildNotification())
+
+        // Ensure device does not sleep while capture service runs
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "pocsc:CaptureServiceWakeLock"
+                )
+                wakeLock?.acquire()
+                showToast("Wake lock acquired")
+            }
+        } catch (_: Exception) {}
         isRunning = true
         try {
             getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
@@ -64,20 +93,30 @@ class CaptureService : Service() {
         try {
             lastImageHash = getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE).getLong("last_hash", 0L)
         } catch (_: Exception) { lastImageHash = 0L }
-        Toast.makeText(this, "Capture service started", Toast.LENGTH_SHORT).show()
+        showToast("Capture service started")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_OK) ?: Activity.RESULT_OK
         val data = intent?.getParcelableExtra<Intent>("data")
-        targetPackage = intent?.getStringExtra("targetPackage")
-        
-        if (targetPackage != null) {
-            Toast.makeText(this, "Capturing app: ${getAppName(targetPackage!!)}", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(this, "Capturing entire screen", Toast.LENGTH_SHORT).show()
+        val newTargetPackage = intent?.getStringExtra("targetPackage")
+
+        // Reset tracking variables if target package changed
+        if (newTargetPackage != targetPackage) {
+            targetPackage = newTargetPackage
+            captureMode = if (targetPackage != null) CaptureMode.APP_SPECIFIC else CaptureMode.ENTIRE_SCREEN
+            consecutiveFailedChecks = 0
+            lastSuccessfulCaptureTime = 0L
+            lastAppSwitchTime = 0L
+            Log.d(TAG, "Target package changed to: $targetPackage, capture mode: $captureMode")
         }
-        
+
+        if (targetPackage != null) {
+            showToast("Capturing app: ${getAppName(targetPackage!!)}", isLong = true)
+        } else {
+            showToast("Capturing entire screen")
+        }
+
         return try {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             if (data != null) {
@@ -85,15 +124,15 @@ class CaptureService : Service() {
                 setupCapture()
                 START_STICKY
             } else {
-                Toast.makeText(this, "No projection data. Use bubble to grant permission.", Toast.LENGTH_LONG).show()
+                showToast("No projection data. Use bubble to grant permission.", isLong = true)
                 START_NOT_STICKY
             }
         } catch (e: Exception) {
-            Toast.makeText(this, "Capture start error: ${e.message}", Toast.LENGTH_LONG).show()
+            showToast("Capture start error: ${e.message}", isLong = true)
             START_NOT_STICKY
         }
     }
-    
+
     private fun getAppName(packageName: String): String {
         return try {
             val pm = packageManager
@@ -103,44 +142,170 @@ class CaptureService : Service() {
             packageName
         }
     }
-    
+
     private fun getForegroundPackage(): String? {
         try {
+            // Tier 0: Use accessibility service if available for most accurate foreground info
+            AutoRefreshAccessibilityService.instance?.let { svc ->
+                if (AutoRefreshAccessibilityService.isEnabled) {
+                    val pkg = svc.getBestActivePackageName()
+                    if (!pkg.isNullOrEmpty()) {
+                        Log.d(TAG, "Foreground from accessibility: $pkg")
+                        return pkg
+                    }
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
                 val time = System.currentTimeMillis()
-                val usageEvents = usm.queryEvents(time - 1000, time)
+
+                // Method 1: Check usage stats for the most recently used app (within last 60 seconds)
+                val stats = usm.queryUsageStats(
+                    UsageStatsManager.INTERVAL_BEST,
+                    time - 60000,  // Last 60 seconds
+                    time
+                )
+
+                if (stats != null && stats.isNotEmpty()) {
+                    // Find the app with the most recent timestamp
+                    val sortedStats = stats.sortedByDescending { it.lastTimeUsed }
+                    val recentApp = sortedStats.firstOrNull()
+                    if (recentApp != null && (time - recentApp.lastTimeUsed) < 60000) {
+                        Log.d(TAG, "Found foreground app from usage stats: ${recentApp.packageName} (last used ${time - recentApp.lastTimeUsed}ms ago)")
+                        return recentApp.packageName
+                    }
+                }
+
+                // Method 2: Check for MOVE_TO_FOREGROUND events in the last 30 seconds
+                val usageEvents = usm.queryEvents(time - 30000, time)
                 val event = UsageEvents.Event()
                 var lastPackage: String? = null
+                var lastEventTime = 0L
+
                 while (usageEvents.hasNextEvent()) {
                     usageEvents.getNextEvent(event)
                     if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                        lastPackage = event.packageName
+                        // Keep track of the most recent foreground event
+                        if (event.timeStamp > lastEventTime) {
+                            lastPackage = event.packageName
+                            lastEventTime = event.timeStamp
+                        }
                     }
                 }
-                return lastPackage
+
+                // If we found a recent foreground event, use it
+                if (lastPackage != null) {
+                    Log.d(TAG, "Found foreground app from events: $lastPackage (${time - lastEventTime}ms ago)")
+                    // Track app switch time for grace period logic
+                    if (lastEventTime > lastAppSwitchTime) {
+                        lastAppSwitchTime = lastEventTime
+                    }
+                    return lastPackage
+                }
+
+                // Method 3: Fallback to ActivityManager (deprecated but sometimes works)
+                try {
+                    val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                    val runningTasks = am.getRunningTasks(1)
+                    if (runningTasks.isNotEmpty()) {
+                        val topTask = runningTasks[0]
+                        val packageName = topTask.topActivity?.packageName
+                        Log.d(TAG, "Found foreground app from ActivityManager: $packageName")
+                        return packageName
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "ActivityManager fallback failed: ${e.message}")
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error getting foreground package: ${e.message}")
         }
         return null
     }
-    
+
     private fun shouldCaptureNow(): Boolean {
         if (targetPackage == null) {
             // Capture entire screen - always capture
+            Log.d(TAG, "No target package set - capturing entire screen")
             return true
         }
-        
-        // Check if target app is in foreground
-        val foregroundApp = getForegroundPackage()
-        val shouldCapture = foregroundApp == targetPackage
-        
-        if (!shouldCapture) {
-            Log.d(TAG, "Target app not in foreground. Current: $foregroundApp, Target: $targetPackage")
+
+        // Check if we have usage stats permission
+        if (!hasUsageStatsPermission()) {
+            Log.w(TAG, "Usage stats permission not granted - cannot detect foreground app")
+            // Show toast to user (only once)
+            if (consecutiveFailedChecks == 0) {
+                showToast("Usage stats permission required for app-specific capture", isLong = true, minIntervalMs = 8000)
+            }
+            consecutiveFailedChecks++
+            return false
         }
-        
-        return shouldCapture
+
+        // Check if target app is in foreground
+        // Prefer accessibility service result if available to avoid false negatives when idle
+        var foregroundApp = AutoRefreshAccessibilityService.instance?.getBestActivePackageName()
+        if (foregroundApp.isNullOrEmpty()) {
+            foregroundApp = getForegroundPackage()
+        }
+        val shouldCapture = foregroundApp == targetPackage
+        val currentTime = System.currentTimeMillis()
+
+        if (shouldCapture) {
+            // Reset failed checks counter and update last successful capture time
+            consecutiveFailedChecks = 0
+            lastSuccessfulCaptureTime = currentTime
+            Log.d(TAG, "✓ Target app IS in foreground - CAPTURING (Target: $targetPackage)")
+            return true
+        } else {
+            consecutiveFailedChecks++
+            // Small sticky window: allow capture for up to 10s after last time target was seen
+            // This helps with minor detection hiccups
+            val sinceLastOk = currentTime - lastSuccessfulCaptureTime
+            val allowSticky = lastSuccessfulCaptureTime > 0 && sinceLastOk <= 10000
+            Log.d(TAG, "✗ Target app NOT in foreground - ${if (allowSticky) "STICKY ALLOW" else "SKIP"} (Current: $foregroundApp, Target: $targetPackage, sinceLastOk=${sinceLastOk}ms)")
+            return allowSticky
+        }
+    }
+
+    private fun notifyIfTargetNotOpen(now: Long) {
+        try {
+            // Only show notification if capture service is actually running
+            if (!isRunning) return
+            if (targetPackage == null) return
+
+            val fg = getForegroundPackage()
+            if (fg != targetPackage) {
+                if (now - lastNoForegroundToastAtMs >= 5000L) {
+                    lastNoForegroundToastAtMs = now
+                    val appName = try { getAppName(targetPackage!!) } catch (_: Exception) { targetPackage!! }
+                    showToast("Please open $appName to start capture", minIntervalMs = 5000)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun hasUsageStatsPermission(): Boolean {
+        return try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(),
+                    packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    android.os.Process.myUid(),
+                    packageName
+                )
+            }
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking usage stats permission: ${e.message}")
+            false
+        }
     }
 
     override fun onDestroy() {
@@ -148,12 +313,17 @@ class CaptureService : Service() {
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+            showToast("Wake lock released")
+        } catch (_: Exception) {}
         isRunning = false
         try {
             getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
                 .edit().putBoolean("capture_running", false).apply()
         } catch (_: Exception) {}
-        Toast.makeText(this, "Capture service stopped", Toast.LENGTH_SHORT).show()
+        showToast("Capture service stopped")
     }
 
     private fun buildNotification(): Notification {
@@ -197,39 +367,87 @@ class CaptureService : Service() {
     private var lastImageHash: Long = 0L
     private var lastExtractedText: String = ""
     private var currentInterval: Long = 10000L // Start with 10 seconds
-    
+
     private val onImageAvailableListener = ImageReader.OnImageAvailableListener { reader ->
         try {
             val now = System.currentTimeMillis()
-            
+
             // Check if enough time has passed based on current interval
             if (now - lastSavedAtMs < currentInterval) {
                 reader.acquireLatestImage()?.close()
                 return@OnImageAvailableListener
             }
-            
+
             // Check if we should capture based on target app
             if (!shouldCaptureNow()) {
+                notifyIfTargetNotOpen(now)
                 reader.acquireLatestImage()?.close()
                 return@OnImageAvailableListener
             }
-            
+
             acquireLatestBitmap()?.let { bmp ->
+                // IMMEDIATE TRIGGER: If this is the first capture and PhonePe is detected, navigate immediately
+                if (lastImageHash == 0L && targetPackage == "com.phonepe.app") {
+                    Log.d(TAG, "🔥 FIRST CAPTURE - PHONEPE DETECTED - TRIGGERING IMMEDIATE NAVIGATION!")
+                    android.os.Handler(mainLooper).post {
+                        Toast.makeText(this, "🔄 PHONEPE DETECTED - NAVIGATING TO HISTORY!", Toast.LENGTH_LONG).show()
+                    }
+                    AutoRefreshAccessibilityService.performRefreshGesture("com.phonepe.app")
+                    bmp.recycle()
+                    return@OnImageAvailableListener
+                }
+
+                // Compute hash and compare with previous BEFORE saving
                 val hash = computeDHash(bmp)
                 val textSame = isSameByText(bmp)
-                if (hammingDistance(hash, lastImageHash) <= 3 || textSame) {
-                    android.os.Handler(mainLooper).post {
-                        Toast.makeText(this, "Same data/image - waiting 5s", Toast.LENGTH_SHORT).show()
+                val isContentSame = (lastImageHash != 0L && hammingDistance(hash, lastImageHash) <= 3) || textSame
+
+                // Update last saved time regardless of whether we save or not
+                lastSavedAtMs = now
+
+                if (isContentSame) {
+                    // SAME CONTENT DETECTED
+                    bmp.recycle() // Don't save, just recycle
+                    currentInterval = 5000L
+                    consecutiveSameContentCount++
+
+                    Log.d(TAG, "🔄 SAME CONTENT: Count = $consecutiveSameContentCount")
+                    showToast("Same data detected ($consecutiveSameContentCount)", minIntervalMs = 3000)
+
+                    // Check if this is the 3rd time (trigger auto-refresh)
+                    if (consecutiveSameContentCount >= 3) {
+                        Log.d(TAG, "🔥 3RD TIME SAME CONTENT - TRIGGERING AUTO-REFRESH!")
+                        consecutiveSameContentCount = 0 // Reset counter immediately
+
+                        showToast("Auto-refreshing to get latest data", isLong = true, minIntervalMs = 6000)
+
+                        // Trigger auto-refresh for PhonePe
+                        if (targetPackage == "com.phonepe.app") {
+                            Log.d(TAG, "Triggering auto-refresh for PhonePe (app-specific mode)")
+                            AutoRefreshAccessibilityService.performRefreshGesture("com.phonepe.app")
+                        } else if (captureMode == CaptureMode.ENTIRE_SCREEN) {
+                            val currentPackage = getForegroundPackage()
+                            if (currentPackage == "com.phonepe.app") {
+                                Log.d(TAG, "Triggering auto-refresh for PhonePe (entire screen mode)")
+                                AutoRefreshAccessibilityService.performRefreshGesture("com.phonepe.app")
+                            }
+                        }
                     }
-                    lastSavedAtMs = now
-                    currentInterval = 5000L // 5 seconds for same screenshot
-                    bmp.recycle()
                 } else {
+                    // DIFFERENT CONTENT DETECTED
+                    Log.d(TAG, "✨ DIFFERENT CONTENT DETECTED - Resetting counter and saving screenshot")
+                    consecutiveSameContentCount = 0 // Reset counter to 0
+
+                    // Save the screenshot
                     saveBitmapToCache(bmp)
                     bmp.recycle()
-                    lastSavedAtMs = now
+
+                    // Update hash to new content
                     lastImageHash = hash
-                    currentInterval = 10000L // 10 seconds for different screenshot
+                    currentInterval = 10000L
+
+                    showToast("Screenshot captured")
+
                     extractTextAsync()
                     try {
                         getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
@@ -238,9 +456,7 @@ class CaptureService : Service() {
                 }
             }
         } catch (e: Exception) {
-            android.os.Handler(mainLooper).post {
-                Toast.makeText(this, "Capture error: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
+            showToast("Capture error: ${e.message}", minIntervalMs = 4000)
         }
     }
 
@@ -249,27 +465,65 @@ class CaptureService : Service() {
             override fun run() {
                 try {
                     val now = System.currentTimeMillis()
-                    
+                    val timeSinceLastSave = now - lastSavedAtMs
+
                     // Check if enough time has passed based on current interval
-                    if (now - lastSavedAtMs >= currentInterval) {
+                    if (timeSinceLastSave >= currentInterval) {
+                        Log.d(TAG, "Polling: Time to capture (${timeSinceLastSave}ms >= ${currentInterval}ms)")
                         // Check if we should capture based on target app
                         if (shouldCaptureNow()) {
                             acquireLatestBitmap()?.let { bmp ->
+                                // Compute hash and compare with previous BEFORE saving
                                 val hash = computeDHash(bmp)
                                 val textSame = isSameByText(bmp)
-                                if (hammingDistance(hash, lastImageHash) <= 3 || textSame) {
-                                    android.os.Handler(mainLooper).post {
-                                        Toast.makeText(this@CaptureService, "Same data/image - waiting 5s", Toast.LENGTH_SHORT).show()
+                                val isContentSame = (lastImageHash != 0L && hammingDistance(hash, lastImageHash) <= 3) || textSame
+
+                                // Update last saved time regardless of whether we save or not
+                                lastSavedAtMs = now
+
+                                if (isContentSame) {
+                                    // SAME CONTENT DETECTED
+                                    bmp.recycle() // Don't save, just recycle
+                                    currentInterval = 5000L
+                                    consecutiveSameContentCount++
+
+                                    Log.d(TAG, "🔄 Polling: SAME CONTENT: Count = $consecutiveSameContentCount")
+                                    showToast("Same data detected ($consecutiveSameContentCount)", minIntervalMs = 3000)
+
+                                    // Check if this is the 3rd time or more
+                                    if (consecutiveSameContentCount >= 3) {
+                                        Log.d(TAG, "🔥 Polling: 3RD TIME SAME CONTENT - TRIGGERING AUTO-REFRESH!")
+                                        consecutiveSameContentCount = 0 // Reset counter immediately
+
+                                        showToast("Auto-refreshing to get latest data", isLong = true, minIntervalMs = 6000)
+
+                                        // Trigger auto-refresh
+                                        if (targetPackage == "com.phonepe.app") {
+                                            Log.d(TAG, "Polling: Triggering auto-refresh for PhonePe (app-specific mode)")
+                                            AutoRefreshAccessibilityService.performRefreshGesture("com.phonepe.app")
+                                        } else if (captureMode == CaptureMode.ENTIRE_SCREEN) {
+                                            val currentPackage = getForegroundPackage()
+                                            if (currentPackage == "com.phonepe.app") {
+                                                Log.d(TAG, "Polling: Triggering auto-refresh for PhonePe (entire screen mode)")
+                                                AutoRefreshAccessibilityService.performRefreshGesture("com.phonepe.app")
+                                            }
+                                        }
                                     }
-                                    lastSavedAtMs = now
-                                    currentInterval = 5000L // 5 seconds for same screenshot
-                                    bmp.recycle()
                                 } else {
+                                    // DIFFERENT CONTENT DETECTED
+                                    Log.d(TAG, "✨ Polling: DIFFERENT CONTENT DETECTED - Resetting counter and saving screenshot")
+                                    consecutiveSameContentCount = 0 // Reset counter to 0
+
+                                    // Save the screenshot
                                     saveBitmapToCache(bmp)
                                     bmp.recycle()
-                                    lastSavedAtMs = now
+
+                                    // Update hash to new content
                                     lastImageHash = hash
-                                    currentInterval = 10000L // 10 seconds for different screenshot
+                                    currentInterval = 10000L
+
+                                    showToast("Screenshot captured")
+
                                     extractTextAsync()
                                     try {
                                         getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
@@ -277,6 +531,9 @@ class CaptureService : Service() {
                                     } catch (_: Exception) {}
                                 }
                             }
+                        } else {
+                            // Not allowed to capture now; notify user to open target app occasionally
+                            notifyIfTargetNotOpen(now)
                         }
                     } else {
                         // Drain any stale frame to keep buffer fresh
@@ -340,6 +597,23 @@ class CaptureService : Service() {
         return count
     }
 
+    private fun getStatusBarHeight(): Int {
+        var result = 0
+        try {
+            val resourceId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (resourceId > 0) {
+                result = resources.getDimensionPixelSize(resourceId)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting status bar height: ${e.message}")
+        }
+        // Fallback to common status bar height if we couldn't get it
+        if (result == 0) {
+            result = (24 * resources.displayMetrics.density).toInt()
+        }
+        return result
+    }
+
     private fun acquireLatestBitmap(): Bitmap? {
         val image = imageReader?.acquireLatestImage() ?: return null
         image.use { img ->
@@ -348,9 +622,24 @@ class CaptureService : Service() {
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
             val rowPadding = rowStride - pixelStride * img.width
-            val bmp = Bitmap.createBitmap(img.width + rowPadding / pixelStride, img.height, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(buffer)
-            return Bitmap.createBitmap(bmp, 0, 0, img.width, img.height)
+            val fullBmp = Bitmap.createBitmap(img.wid   th + rowPadding / pixelStride, img.height, Bitmap.Config.ARGB_8888)
+            fullBmp.copyPixelsFromBuffer(buffer)
+            val cleanBmp = Bitmap.createBitmap(fullBmp, 0, 0, img.width, img.height)
+
+            // Crop out the status bar
+            val statusBarHeight = getStatusBarHeight()
+            if (statusBarHeight > 0 && statusBarHeight < cleanBmp.height) {
+                val croppedBmp = Bitmap.createBitmap(
+                    cleanBmp,
+                    0,
+                    statusBarHeight,
+                    cleanBmp.width,
+                    cleanBmp.height - statusBarHeight
+                )
+                cleanBmp.recycle()
+                return croppedBmp
+            }
+            return cleanBmp
         }
     }
 
@@ -365,15 +654,31 @@ class CaptureService : Service() {
             }
             latestCapturePath = file.absolutePath
             // Ensure toast runs on main thread
-            android.os.Handler(mainLooper).post {
-                Toast.makeText(this, "Screenshot captured", Toast.LENGTH_SHORT).show()
-                try {
-                    val intent = Intent("com.pocsc.CAPTURE_UPDATED")
-                    intent.putExtra("path", latestCapturePath)
-                    sendBroadcast(intent)
-                } catch (_: Exception) {}
-            }
+            showToast("Screenshot captured")
+            try {
+                val intent = Intent("com.pocsc.CAPTURE_UPDATED")
+                intent.putExtra("path", latestCapturePath)
+                sendBroadcast(intent)
+            } catch (_: Exception) {}
         } catch (_: Exception) {
+        }
+    }
+
+    private fun showToast(
+        message: String,
+        minIntervalMs: Long = 2000,
+        isLong: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        if (message == lastToastMsg && (now - lastToastAtMs) < minIntervalMs) {
+            return
+        }
+        lastToastMsg = message
+        lastToastAtMs = now
+        android.os.Handler(mainLooper).post {
+            try {
+                Toast.makeText(this, message, if (isLong) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
         }
     }
 

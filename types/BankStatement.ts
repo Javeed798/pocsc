@@ -1,11 +1,11 @@
 export enum TransactionType {
   Credit = 'Credit',
-  Debit = 'Debit'
+  Debit = 'Debit',
 }
 
 export enum ActionType {
   Telegram = 'Telegram',
-  Manual = 'Manual'
+  Manual = 'Manual',
 }
 
 export interface ITransactionEntry {
@@ -39,7 +39,7 @@ export interface IBankStatementData {
 export interface ICreateBankStatementListRequest {
   recco_id: string;
   bank_name: string;
-  account_name: string;
+  account_number: string;
   action_type: ActionType;
   upload_file_name: string;
   upload_file_id: string;
@@ -52,6 +52,9 @@ export interface IEventQueueData {
   event_name: string;
   data: string;
   timestamp: string;
+  message_id?: string;
+  message_group_id?: string;
+  message_deduplication_id?: string;
 }
 
 export interface BDFQueueConfig {

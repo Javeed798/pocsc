@@ -1,3 +1,30 @@
 {
-  "java.compile.nullAnalysis.mode": "automatic"
+  "java.compile.nullAnalysis.mode": "automatic",
+  "java.configuration.updateBuildConfiguration": "interactive",
+  "java.import.gradle.enabled": true,
+  "java.import.gradle.wrapper.enabled": true,
+  "java.import.gradle.java.home": null,
+  "java.import.gradle.offline.enabled": false,
+  "java.import.gradle.arguments": "",
+  "java.import.gradle.jvmArguments": "",
+  "java.import.gradle.user.home": null,
+  "java.import.exclusions": [
+    "**/node_modules/**",
+    "**/node_modules/@react-native/**",
+    "**/node_modules/react-native-safe-area-context/**",
+    "**/node_modules/@react-native/gradle-plugin/**",
+    "**/node_modules/react-native-safe-area-context/android/**"
+  ],
+  "java.project.sourcePaths": [
+    "android/app/src/main/java"
+  ],
+  "java.project.referencedLibraries": [
+    "android/app/libs/**/*.jar"
+  ],
+  "files.exclude": {
+    "**/node_modules/@react-native/gradle-plugin/.settings": true,
+    "**/node_modules/react-native-safe-area-context/android/.settings": true,
+    "**/node_modules/**/.settings": true
+  },
+  "java.import.gradle.project.import.enabled": false
 }

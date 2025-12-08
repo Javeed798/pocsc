@@ -13,6 +13,8 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.view.LayoutInflater
 import android.widget.ImageView
+import android.widget.TextView
+import android.graphics.Typeface
 import androidx.core.content.ContextCompat
 import android.widget.Toast
 import androidx.core.content.ContextCompat.startForegroundService
@@ -58,14 +60,35 @@ class OverlayService : Service() {
 
     private fun addOverlayBubble() {
         if (bubbleView != null) return
-        val imageView = ImageView(this)
-        
-        // Update button color based on capture state
-        updateButtonColor(imageView)
-        
-        // Make it circular
-        imageView.setPadding(20, 20, 20, 20)
-        
+
+        // Create a container layout for the button
+        val container = LinearLayout(this)
+        container.orientation = LinearLayout.VERTICAL
+        container.gravity = Gravity.CENTER
+
+        // Create the circular background
+        val backgroundView = View(this)
+        backgroundView.layoutParams = LinearLayout.LayoutParams(100, 100)
+
+        // Create the text view
+        val textView = TextView(this)
+        textView.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        textView.gravity = Gravity.CENTER
+        textView.textSize = 12f
+        textView.typeface = Typeface.DEFAULT_BOLD
+        textView.setTextColor(android.graphics.Color.WHITE)
+        textView.setShadowLayer(2f, 1f, 1f, android.graphics.Color.BLACK)
+
+        // Add views to container
+        container.addView(backgroundView)
+        container.addView(textView)
+
+        // Update button appearance based on capture state
+        updateButtonAppearance(backgroundView, textView)
+
         // Tap is handled in DragTouchListener (toggles capture). No direct click action here.
         params = WindowManager.LayoutParams(
             100, // Fixed width for circular button
@@ -82,46 +105,54 @@ class OverlayService : Service() {
         params?.gravity = Gravity.TOP or Gravity.END
         params?.x = 24
         params?.y = 200
-        imageView.setOnTouchListener(DragTouchListener())
-        windowManager?.addView(imageView, params)
-        bubbleView = imageView
-        
-        // Start periodic refresh to update button color
+        container.setOnTouchListener(DragTouchListener())
+        windowManager?.addView(container, params)
+        bubbleView = container
+
+        // Start periodic refresh to update button appearance
         startColorUpdateTimer()
     }
-    
-    private fun updateButtonColor(view: ImageView) {
+
+    private fun updateButtonAppearance(backgroundView: View, textView: TextView) {
         val sp = getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
         val isCapRunning = try { sp.getBoolean("capture_running", false) } catch (_: Exception) { false }
-        
-        // Set color based on capture state: green for recording, red for stopped
+
+        // Set color and text based on capture state: green for recording, red for stopped
         if (isCapRunning) {
             // Green circle for recording
             val drawable = android.graphics.drawable.GradientDrawable()
             drawable.shape = android.graphics.drawable.GradientDrawable.OVAL
             drawable.setColor(0xFF4CAF50.toInt()) // Green
-            view.background = drawable
-            view.setImageDrawable(null)
-            view.contentDescription = "Recording - Tap to Stop"
+            drawable.setStroke(4, 0xFF2E7D32.toInt()) // Dark green border
+            backgroundView.background = drawable
+            textView.text = "⏹"
+            textView.textSize = 24f
+            textView.contentDescription = "Recording - Tap to Stop"
         } else {
             // Red circle for stopped
             val drawable = android.graphics.drawable.GradientDrawable()
             drawable.shape = android.graphics.drawable.GradientDrawable.OVAL
             drawable.setColor(0xFFE53935.toInt()) // Red
-            view.background = drawable
-            view.setImageDrawable(null)
-            view.contentDescription = "Stopped - Tap to Start"
+            drawable.setStroke(4, 0xFFC62828.toInt()) // Dark red border
+            backgroundView.background = drawable
+            textView.text = "▶"
+            textView.textSize = 24f
+            textView.contentDescription = "Stopped - Tap to Start"
         }
     }
-    
+
     private var colorUpdateHandler: android.os.Handler? = null
     private fun startColorUpdateTimer() {
         colorUpdateHandler = android.os.Handler(mainLooper)
         colorUpdateHandler?.post(object : Runnable {
             override fun run() {
-                bubbleView?.let { view ->
-                    if (view is ImageView) {
-                        updateButtonColor(view)
+                bubbleView?.let { container ->
+                    if (container is LinearLayout && container.childCount >= 2) {
+                        val backgroundView = container.getChildAt(0)
+                        val textView = container.getChildAt(1) as? TextView
+                        if (textView != null) {
+                            updateButtonAppearance(backgroundView, textView)
+                        }
                     }
                 }
                 colorUpdateHandler?.postDelayed(this, 500) // Update every 500ms
@@ -174,36 +205,39 @@ class OverlayService : Service() {
             return false
         }
     }
-    
+
     private fun toggleCapture() {
         val sp = getSharedPreferences("pocsc_prefs", Context.MODE_PRIVATE)
         val runningNow = try { sp.getBoolean("capture_running", false) } catch (_: Exception) { false }
-        
+
         if (runningNow) {
             // Stop capture
             stopService(Intent(this, CaptureService::class.java))
-            Toast.makeText(this, "Capture stopped", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "🛑 Capture stopped", Toast.LENGTH_SHORT).show()
         } else {
             // Start capture - open permission prompt
             val intent = Intent(this, ScreenPermissionActivity::class.java)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             try {
                 startActivity(intent)
+                Toast.makeText(this, "📸 Select capture mode...", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                Toast.makeText(this, "Permission request failed: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "❌ Permission request failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
-        
-        // Update button color immediately
-        bubbleView?.let { view ->
-            if (view is ImageView) {
+
+        // Update button appearance immediately after a short delay
+        bubbleView?.let { container ->
+            if (container is LinearLayout && container.childCount >= 2) {
                 android.os.Handler(mainLooper).postDelayed({
-                    updateButtonColor(view)
-                }, 500)
+                    val backgroundView = container.getChildAt(0)
+                    val textView = container.getChildAt(1) as? TextView
+                    if (textView != null) {
+                        updateButtonAppearance(backgroundView, textView)
+                    }
+                }, 300)
             }
         }
     }
 
 }
-
-
